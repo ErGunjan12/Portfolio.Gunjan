@@ -24,22 +24,26 @@ export const HeroSection: React.FC<HeroSectionProps> = ({ profile }) => {
     setDownloading(true);
     setResumeNotice(null);
     try {
-      const res = await portfolioApi.getResumeDownload();
+      const { blob, filename } = await portfolioApi.downloadResumeFile();
+      const blobUrl = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      link.href = res.download_url;
-      link.target = "_blank";
-      link.rel = "noreferrer";
-      link.download = res.filename;
+      link.href = blobUrl;
+      link.download = filename;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     } catch (err) {
-      setResumeNotice(
-        extractErrorMessage(
-          err,
-          "Resume PDF is not uploaded yet. Upload via Admin Dashboard."
-        )
-      );
+      if (err instanceof Error && err.message && !("isAxiosError" in err)) {
+        setResumeNotice(err.message);
+      } else {
+        setResumeNotice(
+          extractErrorMessage(
+            err,
+            "Resume PDF is not uploaded yet. Upload via Admin Dashboard."
+          )
+        );
+      }
     } finally {
       setDownloading(false);
     }

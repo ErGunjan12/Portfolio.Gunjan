@@ -349,3 +349,212 @@ def test_file_upload_validation_rules():
         asyncio.run(storage_service.validate_and_read_file(bad_img, kind="image"))
     assert exc_info2.value.status_code == 400
 
+
+def test_supabase_postgres_url_and_connect_args():
+    from app.core.config import Settings
+    from app.database.session import get_connect_args
+
+    assert Settings.normalize_database_url("postgres://u:p@db.ref.supabase.co:5432/postgres").startswith(
+        "postgresql+psycopg://"
+    )
+    assert Settings.normalize_database_url("postgresql://u:p@db.ref.supabase.co:5432/postgres").startswith(
+        "postgresql+psycopg://"
+    )
+    assert Settings.normalize_database_url("postgresql+psycopg2://u:p@db.ref.supabase.co:5432/postgres").startswith(
+        "postgresql+psycopg://"
+    )
+
+    direct_args = get_connect_args("postgresql+psycopg://u:p@db.ref.supabase.co:5432/postgres")
+    assert direct_args == {"sslmode": "require"}
+
+    pooler_args = get_connect_args(
+        "postgresql+psycopg://u:p@aws-0-ap-south-1.pooler.supabase.com:6543/postgres"
+    )
+    assert pooler_args == {"sslmode": "require", "prepare_threshold": None}
+
+    sqlite_args = get_connect_args("sqlite:///./local_portfolio.db")
+    assert sqlite_args == {"check_same_thread": False}
+
+
+def test_resume_upload_replace_and_download_flow(test_client, monkeypatch: pytest.MonkeyPatch):
+    import httpx
+    from app.core.config import get_settings
+
+    client, _ = test_client
+    token = _login_admin(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Enable test Supabase configuration (mocked HTTP transport below)
+    monkeypatch.setenv("SUPABASE_URL", "https://mock-project.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    get_settings.cache_clear()
+
+    stored_objects = {}
+    bucket_exists = {"resumes": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/storage/v1/bucket/resumes":
+            if bucket_exists["resumes"]:
+                return httpx.Response(200, json={"id": "resumes", "name": "resumes"})
+            return httpx.Response(404, json={"error": "Bucket not found"})
+
+        if request.method == "POST" and path == "/storage/v1/bucket":
+            bucket_exists["resumes"] = True
+            return httpx.Response(201, json={"name": "resumes"})
+
+        if request.method == "POST" and path.startswith("/storage/v1/object/resumes/"):
+            obj_key = path.split("/storage/v1/object/resumes/", 1)[1]
+            stored_objects[obj_key] = request.content
+            return httpx.Response(200, json={"Key": f"resumes/{obj_key}"})
+
+        if request.method == "POST" and path.startswith("/storage/v1/object/sign/resumes/"):
+            obj_key = path.split("/storage/v1/object/sign/resumes/", 1)[1]
+            return httpx.Response(
+                200, json={"signedURL": f"/object/sign/resumes/{obj_key}?token=mock-sig"}
+            )
+
+        if request.method == "GET" and path.startswith("/storage/v1/object/authenticated/resumes/"):
+            obj_key = path.split("/storage/v1/object/authenticated/resumes/", 1)[1]
+            if obj_key not in stored_objects:
+                return httpx.Response(404, json={"error": "Not found"})
+            return httpx.Response(200, content=stored_objects[obj_key])
+
+        if request.method == "DELETE" and path == "/storage/v1/object/resumes":
+            import json as _json
+            body = _json.loads(request.content.decode("utf-8"))
+            for prefix in body.get("prefixes", []):
+                stored_objects.pop(prefix, None)
+            return httpx.Response(200, json=[])
+
+        return httpx.Response(500, json={"error": f"Unhandled mock path {path}"})
+
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: orig_async_client(
+            transport=httpx.MockTransport(handler), **kwargs
+        ),
+    )
+
+    # 1. Reject non-PDF upload
+    bad_ext = client.post(
+        "/api/admin/upload/resume",
+        headers=headers,
+        files={"file": ("resume.txt", b"hello", "text/plain")},
+    )
+    assert bad_ext.status_code == 400
+
+    # 2. Upload first PDF (bucket auto-created)
+    pdf_v1 = b"%PDF-1.4\n%resume v1\n%%EOF"
+    up1 = client.post(
+        "/api/admin/upload/resume",
+        headers=headers,
+        files={"file": ("Gunjan_Resume_v1.pdf", pdf_v1, "application/pdf")},
+    )
+    assert up1.status_code == 200, up1.text
+    assert bucket_exists["resumes"] is True
+    first_path = up1.json()["path"]
+    assert first_path in stored_objects
+
+    # 3. Verify public profile & download endpoints reflect v1
+    dl_meta = client.get("/api/resume/download")
+    assert dl_meta.status_code == 200
+    assert dl_meta.json()["filename"] == "Gunjan_Resume_v1.pdf"
+    assert dl_meta.json()["is_signed"] is True
+
+    dl_file = client.get("/api/resume/file")
+    assert dl_file.status_code == 200
+    assert dl_file.content == pdf_v1
+    assert "Gunjan_Resume_v1.pdf" in dl_file.headers["content-disposition"]
+
+    # 4. Replace with second PDF and verify old object was cleaned up
+    pdf_v2 = b"%PDF-1.7\n%resume v2 updated\n%%EOF"
+    up2 = client.post(
+        "/api/admin/upload/resume",
+        headers=headers,
+        files={"file": ("Gunjan_Resume_v2.pdf", pdf_v2, "application/pdf")},
+    )
+    assert up2.status_code == 200
+    second_path = up2.json()["path"]
+    assert second_path != first_path
+    assert first_path not in stored_objects
+    assert second_path in stored_objects
+
+    dl_file_v2 = client.get("/api/resume/file")
+    assert dl_file_v2.status_code == 200
+    assert dl_file_v2.content == pdf_v2
+    assert "Gunjan_Resume_v2.pdf" in dl_file_v2.headers["content-disposition"]
+
+    get_settings.cache_clear()
+
+
+def test_settings_reload_on_env_mtime_and_configured_upload_not_503(
+    test_client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+    import httpx
+    from app.core import config as config_mod
+
+    client, _ = test_client
+    token = _login_admin(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. Verify get_settings() reloads automatically when .env file mtime changes
+    fake_backend_dir = tmp_path / "fake_backend"
+    fake_backend_dir.mkdir()
+    env_file = fake_backend_dir / ".env"
+    env_file.write_text("SUPABASE_URL=\nSUPABASE_SERVICE_ROLE_KEY=\n", encoding="utf-8")
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.setattr(config_mod, "BACKEND_DIR", fake_backend_dir)
+    config_mod.get_settings.cache_clear()
+
+    assert config_mod.get_settings().supabase_configured is False
+
+    # Update .env and bump mtime explicitly without calling cache_clear()
+    env_file.write_text(
+        "SUPABASE_URL=https://reloaded.supabase.co\nSUPABASE_SERVICE_ROLE_KEY=reloaded-key\n",
+        encoding="utf-8",
+    )
+    stat = env_file.stat()
+    os.utime(env_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    reloaded = config_mod.get_settings()
+    assert reloaded.supabase_configured is True
+
+    # 2. Prove POST /api/admin/upload/resume proceeds past _ensure_configured() (never returns 503)
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/storage/v1/bucket/resumes":
+            return httpx.Response(200, json={"id": "resumes", "name": "resumes"})
+        if request.method == "POST" and request.url.path.startswith("/storage/v1/object/resumes/"):
+            return httpx.Response(200, json={"Key": "resumes/ok.pdf"})
+        if request.method == "POST" and request.url.path.startswith("/storage/v1/object/sign/resumes/"):
+            return httpx.Response(200, json={"signedURL": "/object/sign/resumes/ok.pdf?token=t"})
+        return httpx.Response(404, json={"error": "not found"})
+
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: orig_async_client(
+            transport=httpx.MockTransport(mock_handler), **kwargs
+        ),
+    )
+
+    resp = client.post(
+        "/api/admin/upload/resume",
+        headers=headers,
+        files={"file": ("Regression_Resume.pdf", b"%PDF-1.4\n%%EOF", "application/pdf")},
+    )
+    assert resp.status_code != 503
+    assert "not configured" not in resp.text.lower()
+    assert resp.status_code == 200
+
+    config_mod.get_settings.cache_clear()
+
+
+
+

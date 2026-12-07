@@ -1,16 +1,19 @@
 import secrets
 from functools import lru_cache
+from pathlib import Path
 from typing import List
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(str(BACKEND_DIR / ".env"), ".env"),
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="ignore",
@@ -67,6 +70,8 @@ class Settings(BaseSettings):
             return "postgresql+psycopg://" + url[len("postgres://"):]
         if url.startswith("postgresql://"):
             return "postgresql+psycopg://" + url[len("postgresql://"):]
+        if url.startswith("postgresql+psycopg2://"):
+            return "postgresql+psycopg://" + url[len("postgresql+psycopg2://"):]
         return url
 
     @property
@@ -104,6 +109,19 @@ class Settings(BaseSettings):
         return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
 
-@lru_cache
+@lru_cache(maxsize=2)
+def _load_settings_for_mtime(env_mtime_ns: int) -> Settings:  # noqa: ARG001
+    return Settings(_env_file=(str(BACKEND_DIR / ".env"), ".env"))
+
+
 def get_settings() -> Settings:
-    return Settings()
+    """Return cached Settings, reloading automatically if backend/.env changes."""
+    env_path = BACKEND_DIR / ".env"
+    try:
+        mtime_ns = env_path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return _load_settings_for_mtime(mtime_ns)
+
+
+get_settings.cache_clear = _load_settings_for_mtime.cache_clear  # type: ignore[attr-defined]

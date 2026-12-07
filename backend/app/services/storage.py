@@ -1,3 +1,4 @@
+import logging
 import re
 import uuid
 from pathlib import Path
@@ -8,15 +9,19 @@ from fastapi import HTTPException, UploadFile, status
 
 from app.core.config import get_settings
 
+logger = logging.getLogger(__name__)
+
 ALLOWED_IMAGE_TYPES: Dict[str, Tuple[str, ...]] = {
     "image/png": (".png",),
     "image/jpeg": (".jpg", ".jpeg"),
     "image/webp": (".webp",),
 }
 
-ALLOWED_PDF_TYPES: Dict[str, Tuple[str, ...]] = {
-    "application/pdf": (".pdf",),
-}
+ALLOWED_PDF_TYPES: Tuple[str, ...] = (
+    "application/pdf",
+    "application/x-pdf",
+    "application/octet-stream",
+)
 
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
@@ -31,7 +36,8 @@ def _sanitize_filename(filename: Optional[str], default_ext: str) -> str:
 
 def _validate_magic_bytes(content: bytes, content_type: str) -> bool:
     if content_type == "application/pdf":
-        return content.startswith(b"%PDF-")
+        head = content[:1024].lstrip(b"\xef\xbb\xbf \t\r\n")
+        return head.startswith(b"%PDF-")
     if content_type == "image/png":
         return content.startswith(b"\x89PNG\r\n\x1a\n")
     if content_type == "image/jpeg":
@@ -51,7 +57,7 @@ class SupabaseStorageService:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=(
                     "Supabase Storage is not configured. Set SUPABASE_URL and "
-                    "SUPABASE_SERVICE_ROLE_KEY in backend/.env to enable file uploads."
+                    "SUPABASE_SERVICE_ROLE_KEY in backend/.env to enable resume uploads."
                 ),
             )
         return settings.SUPABASE_URL.rstrip("/"), settings.SUPABASE_SERVICE_ROLE_KEY.strip()
@@ -65,28 +71,87 @@ class SupabaseStorageService:
             headers["Content-Type"] = content_type
         return headers
 
+    async def ensure_bucket_exists(
+        self,
+        *,
+        bucket: str,
+        is_public: bool,
+        allowed_mime_types: Optional[list[str]] = None,
+    ) -> None:
+        """Verify the target Supabase bucket exists, creating it safely if missing."""
+        base_url, service_key = self._ensure_configured()
+        settings = get_settings()
+        bucket_url = f"{base_url}/storage/v1/bucket/{bucket}"
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            check_resp = await client.get(bucket_url, headers=self._headers(service_key))
+            if check_resp.status_code == 200:
+                return
+
+            if check_resp.status_code in (401, 403):
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Supabase Storage authentication failed. Verify SUPABASE_SERVICE_ROLE_KEY.",
+                )
+
+            payload: Dict[str, object] = {
+                "id": bucket,
+                "name": bucket,
+                "public": is_public,
+                "file_size_limit": settings.max_upload_bytes,
+            }
+            if allowed_mime_types:
+                payload["allowed_mime_types"] = allowed_mime_types
+
+            create_resp = await client.post(
+                f"{base_url}/storage/v1/bucket",
+                json=payload,
+                headers=self._headers(service_key, content_type="application/json"),
+            )
+            if create_resp.status_code not in (200, 201, 409):
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=(
+                        f"Supabase bucket '{bucket}' does not exist and could not be created "
+                        f"automatically ({create_resp.status_code}). Create a bucket named "
+                        f"'{bucket}' in Supabase Dashboard -> Storage."
+                    ),
+                )
+
     async def validate_and_read_file(
         self, upload: UploadFile, *, kind: str
     ) -> Tuple[bytes, str, str]:
         settings = get_settings()
-        allowed_map = ALLOWED_PDF_TYPES if kind == "pdf" else ALLOWED_IMAGE_TYPES
         default_ext = ".pdf" if kind == "pdf" else ".png"
-
-        content_type = (upload.content_type or "").lower().strip()
-        if content_type not in allowed_map:
-            allowed_str = ", ".join(allowed_map.keys())
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Unsupported file type '{content_type}'. Allowed: {allowed_str}.",
-            )
-
         safe_name = _sanitize_filename(upload.filename, default_ext)
         ext = Path(safe_name).suffix.lower()
-        if ext not in allowed_map[content_type]:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"File extension '{ext}' does not match content type '{content_type}'.",
-            )
+        raw_content_type = (upload.content_type or "").lower().strip()
+
+        if kind == "pdf":
+            if ext != ".pdf":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Only PDF (.pdf) resume files are allowed.",
+                )
+            if raw_content_type and raw_content_type not in ALLOWED_PDF_TYPES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unsupported file type '{raw_content_type}'. Only PDF files are allowed.",
+                )
+            normalized_content_type = "application/pdf"
+        else:
+            if raw_content_type not in ALLOWED_IMAGE_TYPES:
+                allowed_str = ", ".join(ALLOWED_IMAGE_TYPES.keys())
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unsupported file type '{raw_content_type}'. Allowed: {allowed_str}.",
+                )
+            if ext not in ALLOWED_IMAGE_TYPES[raw_content_type]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"File extension '{ext}' does not match content type '{raw_content_type}'.",
+                )
+            normalized_content_type = raw_content_type
 
         data = await upload.read()
         if not data:
@@ -99,13 +164,13 @@ class SupabaseStorageService:
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 detail=f"File exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
             )
-        if not _validate_magic_bytes(data, content_type):
+        if not _validate_magic_bytes(data, normalized_content_type):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="File signature does not match the declared file format.",
+                detail="Invalid file signature. Please upload a valid PDF or image file.",
             )
 
-        return data, safe_name, content_type
+        return data, safe_name, normalized_content_type
 
     async def upload_file(
         self,
@@ -118,6 +183,15 @@ class SupabaseStorageService:
     ) -> Dict[str, object]:
         base_url, service_key = self._ensure_configured()
         data, safe_name, content_type = await self.validate_and_read_file(upload, kind=kind)
+
+        allowed_mimes = (
+            ["application/pdf"] if kind == "pdf" else list(ALLOWED_IMAGE_TYPES.keys())
+        )
+        await self.ensure_bucket_exists(
+            bucket=bucket,
+            is_public=is_public_bucket,
+            allowed_mime_types=allowed_mimes,
+        )
 
         unique_name = f"{uuid.uuid4().hex[:12]}-{safe_name}"
         object_path = f"{folder.strip('/')}/{unique_name}" if folder.strip("/") else unique_name
@@ -151,6 +225,24 @@ class SupabaseStorageService:
             "content_type": content_type,
             "size_bytes": len(data),
         }
+
+    async def download_file_bytes(self, *, bucket: str, object_path: str) -> bytes:
+        """Download file bytes securely from Supabase Storage using the Service Role Key."""
+        base_url, service_key = self._ensure_configured()
+        endpoint = f"{base_url}/storage/v1/object/authenticated/{bucket}/{object_path}"
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(endpoint, headers=self._headers(service_key))
+            if resp.status_code == 404:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Resume file was not found in Supabase Storage.",
+                )
+            if resp.status_code != 200:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Failed to retrieve resume from Supabase Storage ({resp.status_code}).",
+                )
+            return resp.content
 
     async def create_signed_url(self, *, bucket: str, object_path: str) -> str:
         base_url, service_key = self._ensure_configured()
@@ -190,13 +282,16 @@ class SupabaseStorageService:
         base_url = settings.SUPABASE_URL.rstrip("/")
         service_key = settings.SUPABASE_SERVICE_ROLE_KEY.strip()
         endpoint = f"{base_url}/storage/v1/object/{bucket}"
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            await client.request(
-                "DELETE",
-                endpoint,
-                json={"prefixes": [object_path]},
-                headers=self._headers(service_key, content_type="application/json"),
-            )
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                await client.request(
+                    "DELETE",
+                    endpoint,
+                    json={"prefixes": [object_path]},
+                    headers=self._headers(service_key, content_type="application/json"),
+                )
+        except Exception as exc:
+            logger.warning("Non-fatal cleanup error deleting '%s': %s", object_path, exc)
 
 
 storage_service = SupabaseStorageService()

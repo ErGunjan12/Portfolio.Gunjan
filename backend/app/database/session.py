@@ -1,5 +1,6 @@
 from functools import lru_cache
-from typing import Generator
+from typing import Any, Dict, Generator
+from urllib.parse import urlparse
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
@@ -12,19 +13,41 @@ class Base(DeclarativeBase):
     """Base SQLAlchemy declarative class."""
 
 
+def get_connect_args(database_url: str) -> Dict[str, Any]:
+    """Build driver-specific connect_args for SQLite or remote PostgreSQL (Supabase)."""
+    if database_url.startswith("sqlite"):
+        return {"check_same_thread": False}
+
+    connect_args: Dict[str, Any] = {}
+    parsed = urlparse(database_url)
+    host = (parsed.hostname or "").lower()
+    query = (parsed.query or "").lower()
+
+    # Supabase PostgreSQL requires SSL for remote connections
+    if host not in ("localhost", "127.0.0.1", "::1") and "sslmode=" not in query:
+        connect_args["sslmode"] = "require"
+
+    # Supabase Transaction Pooler (port 6543 / pgbouncer) disables psycopg3 prepared statements
+    if parsed.port == 6543 or "pooler" in host:
+        connect_args["prepare_threshold"] = None
+
+    return connect_args
+
+
 def build_engine(database_url: str) -> Engine:
     if not database_url:
         raise RuntimeError(
             "DATABASE_URL is not configured. Set DATABASE_URL in backend/.env "
             "(e.g. PostgreSQL from Supabase or Neon) before starting the API."
         )
-    connect_args = {}
-    engine_kwargs = {"pool_pre_ping": True}
-    if database_url.startswith("sqlite"):
-        connect_args["check_same_thread"] = False
-    else:
+    connect_args = get_connect_args(database_url)
+    engine_kwargs: Dict[str, Any] = {"pool_pre_ping": True}
+
+    if not database_url.startswith("sqlite"):
         engine_kwargs["pool_size"] = 5
         engine_kwargs["max_overflow"] = 10
+        engine_kwargs["pool_recycle"] = 300
+
     return create_engine(database_url, connect_args=connect_args, **engine_kwargs)
 
 

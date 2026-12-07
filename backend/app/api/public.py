@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -130,6 +130,35 @@ async def download_resume(db: Session = Depends(get_db)) -> ResumeDownloadOut:
         download_url=profile.resume_url or "",
         filename=filename,
         is_signed=False,
+    )
+
+
+@router.get("/resume/file")
+async def stream_resume_file(db: Session = Depends(get_db)) -> Response:
+    """Download the latest uploaded resume PDF securely with attachment headers."""
+    settings = get_settings()
+    profile = db.scalar(select(Profile).order_by(Profile.id.asc()))
+    if profile is None or not profile.resume_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                "Resume PDF has not been uploaded to cloud storage yet. "
+                "Upload it via the Admin Dashboard."
+            ),
+        )
+
+    filename = profile.resume_filename or "Gunjan_Nandeshwar_Resume.pdf"
+    pdf_bytes = await storage_service.download_file_bytes(
+        bucket=settings.SUPABASE_BUCKET_RESUMES,
+        object_path=profile.resume_path,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+        },
     )
 
 

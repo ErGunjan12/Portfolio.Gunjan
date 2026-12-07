@@ -105,6 +105,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [resumeUploadProgress, setResumeUploadProgress] = useState<
+    number | null
+  >(null);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
@@ -208,14 +211,21 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     );
   };
 
-  const handleUploadResume = async (file: File) => {
-    await runMutation(
-      async () => {
-        await adminApi.uploadResume(file);
-      },
-      "Resume Uploaded",
-      `Uploaded '${file.name}' to cloud storage.`
-    );
+  const handleUploadResume = async (file: File): Promise<boolean> => {
+    setResumeUploadProgress(0);
+    try {
+      return await runMutation(
+        async () => {
+          await adminApi.uploadResume(file, (percent) => {
+            setResumeUploadProgress(percent);
+          });
+        },
+        "Resume Uploaded",
+        `Uploaded '${file.name}' to Supabase Storage bucket 'resumes'.`
+      );
+    } finally {
+      setResumeUploadProgress(null);
+    }
   };
 
   const handleUploadProfileImage = async (file: File) => {
@@ -474,6 +484,8 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   <AdminProfileTab
                     profile={profile}
                     busy={busyAction}
+                    supabaseConfigured={overview.supabase_configured}
+                    resumeUploadProgress={resumeUploadProgress}
                     onSaveProfile={handleSaveProfile}
                     onUploadResume={handleUploadResume}
                     onUploadProfileImage={handleUploadProfileImage}

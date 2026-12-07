@@ -99,6 +99,33 @@ export const portfolioApi = {
     const { data } = await apiClient.get<ResumeDownloadResponse>("/resume/download");
     return data;
   },
+  downloadResumeFile: async (): Promise<{ blob: Blob; filename: string }> => {
+    try {
+      const response = await apiClient.get<Blob>("/resume/file", {
+        responseType: "blob",
+        headers: { "Cache-Control": "no-cache" },
+      });
+      const disposition = String(response.headers["content-disposition"] || "");
+      const match = disposition.match(/filename="?([^"]+)"?/i);
+      const filename = match?.[1] || "Gunjan_Nandeshwar_Resume.pdf";
+      return { blob: response.data, filename };
+    } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.data instanceof Blob) {
+        try {
+          const text = await err.response.data.text();
+          const parsed = JSON.parse(text) as { detail?: string };
+          if (parsed.detail) {
+            throw new Error(parsed.detail);
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof Error && parseErr.message !== "Unexpected token") {
+            throw parseErr;
+          }
+        }
+      }
+      throw err;
+    }
+  },
   submitContact: async (payload: ContactPayload): Promise<ContactCreateResponse> => {
     const { data } = await apiClient.post<ContactCreateResponse>("/contact", payload);
     return data;
@@ -238,13 +265,23 @@ export const adminApi = {
   },
 
   // Supabase Storage Uploads
-  uploadResume: async (file: File): Promise<UploadResult> => {
+  uploadResume: async (
+    file: File,
+    onProgress?: (percent: number) => void
+  ): Promise<UploadResult> => {
     const formData = new FormData();
     formData.append("file", file);
-    const { data } = await apiClient.post<UploadResult>(
+    const { data } = await apiClient.postForm<UploadResult>(
       "/admin/upload/resume",
       formData,
-      { headers: { "Content-Type": "multipart/form-data" } }
+      {
+        onUploadProgress: (evt) => {
+          if (!onProgress) return;
+          if (evt.total && evt.total > 0) {
+            onProgress(Math.min(100, Math.round((evt.loaded * 100) / evt.total)));
+          }
+        },
+      }
     );
     return data;
   },
@@ -254,20 +291,18 @@ export const adminApi = {
     if (projectId !== undefined) {
       formData.append("project_id", String(projectId));
     }
-    const { data } = await apiClient.post<UploadResult>(
+    const { data } = await apiClient.postForm<UploadResult>(
       "/admin/upload/project-image",
-      formData,
-      { headers: { "Content-Type": "multipart/form-data" } }
+      formData
     );
     return data;
   },
   uploadProfileImage: async (file: File): Promise<UploadResult> => {
     const formData = new FormData();
     formData.append("file", file);
-    const { data } = await apiClient.post<UploadResult>(
+    const { data } = await apiClient.postForm<UploadResult>(
       "/admin/upload/profile-image",
-      formData,
-      { headers: { "Content-Type": "multipart/form-data" } }
+      formData
     );
     return data;
   },

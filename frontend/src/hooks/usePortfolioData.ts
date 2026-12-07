@@ -43,6 +43,16 @@ export function usePortfolioData(): PortfolioState {
         portfolioApi.getEducation(),
         portfolioApi.getAchievements(),
       ]);
+      if (
+        !prof ||
+        typeof prof !== "object" ||
+        !Array.isArray(sk) ||
+        !Array.isArray(proj)
+      ) {
+        throw new Error(
+          "Received unexpected response format from /api. Ensure VITE_API_BASE_URL or Vite /api proxy points to the FastAPI backend."
+        );
+      }
       setProfile(prof);
       setSkills(sk);
       setProjects(proj);
